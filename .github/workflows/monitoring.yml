@@ -1,0 +1,169 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Pipeline 3: Monitoring Stack — kube-prometheus-stack (Prometheus + Grafana + Alertmanager)
+# ═══════════════════════════════════════════════════════════════════════════════
+name: "Monitoring Stack — Prometheus + Grafana"
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "helm/kube-prometheus-stack/**"
+      - ".github/workflows/monitoring.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: "dev"
+        type: choice
+        options: [dev, prod]
+      action:
+        description: "Action"
+        required: true
+        default: "upgrade"
+        type: choice
+        options: [upgrade, rollback, uninstall]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  HELM_VERSION:  "3.13.3"
+  CHART_VERSION: "55.5.0"     # kube-prometheus-stack chart version
+  RELEASE_NAME:  "kube-prometheus-stack"
+  NAMESPACE:     "monitoring"
+
+jobs:
+  deploy-monitoring:
+    name: "Deploy Monitoring (${{ inputs.environment || 'dev' }})"
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    env:
+      ENV: ${{ inputs.environment || 'dev' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Get AKS credentials
+        run: |
+          az aks get-credentials \
+            --resource-group "rg-aksplt-${ENV}" \
+            --name "aks-aksplt-${ENV}" \
+            --overwrite-existing
+
+      - name: Install Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Add Prometheus Community Helm repo
+        run: |
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          helm repo update
+
+      - name: Create monitoring namespace
+        run: |
+          kubectl create namespace ${{ env.NAMESPACE }} --dry-run=client -o yaml | kubectl apply -f -
+
+      # ── Create Grafana admin password secret ──────────────────────────────
+      - name: Create Grafana admin secret
+        run: |
+          kubectl create secret generic grafana-admin-secret \
+            --namespace ${{ env.NAMESPACE }} \
+            --from-literal=admin-user=admin \
+            --from-literal=admin-password="${{ secrets.GRAFANA_ADMIN_PASSWORD }}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      # ── Create Alertmanager Slack webhook secret ──────────────────────────
+      - name: Create Alertmanager config secret
+        run: |
+          kubectl create secret generic alertmanager-slack-secret \
+            --namespace ${{ env.NAMESPACE }} \
+            --from-literal=slack-webhook-url="${{ secrets.SLACK_WEBHOOK_URL }}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      # ── Apply Storage Classes ─────────────────────────────────────────────
+      - name: Apply storage classes
+        run: kubectl apply -f k8s/storage-classes.yaml
+
+      # ── Helm upgrade / install ─────────────────────────────────────────────
+      - name: "Deploy: kube-prometheus-stack"
+        if: inputs.action != 'rollback' && inputs.action != 'uninstall'
+        run: |
+          # Substitute DNS_ZONE_NAME placeholder in values file
+          sed -e "s|\${DNS_ZONE_NAME}|${{ secrets.DNS_ZONE_NAME }}|g" \
+              -e "s|\${CLUSTER_NAME}|aks-aksplt-${ENV}|g" \
+              -e "s|\${ENVIRONMENT}|${ENV}|g" \
+              -e "s|\${SLACK_WEBHOOK_URL}|${{ secrets.SLACK_WEBHOOK_URL }}|g" \
+              helm/kube-prometheus-stack/values.yaml > /tmp/prom-values-rendered.yaml
+
+          helm upgrade --install ${{ env.RELEASE_NAME }} \
+            prometheus-community/kube-prometheus-stack \
+            --namespace ${{ env.NAMESPACE }} \
+            --version ${{ env.CHART_VERSION }} \
+            --values /tmp/prom-values-rendered.yaml \
+            --set grafana.adminPassword="${{ secrets.GRAFANA_ADMIN_PASSWORD }}" \
+            --set "grafana.ingress.hosts[0]=grafana.${{ secrets.DNS_ZONE_NAME }}" \
+            --set "grafana.ingress.tls[0].hosts[0]=grafana.${{ secrets.DNS_ZONE_NAME }}" \
+            --set "prometheus.ingress.hosts[0]=prometheus.${{ secrets.DNS_ZONE_NAME }}" \
+            --set "alertmanager.ingress.hosts[0]=alertmanager.${{ secrets.DNS_ZONE_NAME }}" \
+            --wait \
+            --timeout 10m \
+            --atomic
+
+      # ── Rollback ──────────────────────────────────────────────────────────
+      - name: Rollback Helm release
+        if: inputs.action == 'rollback'
+        run: |
+          helm rollback ${{ env.RELEASE_NAME }} \
+            --namespace ${{ env.NAMESPACE }} \
+            --wait
+
+      # ── Uninstall ─────────────────────────────────────────────────────────
+      - name: Uninstall Helm release
+        if: inputs.action == 'uninstall'
+        run: |
+          helm uninstall ${{ env.RELEASE_NAME }} \
+            --namespace ${{ env.NAMESPACE }} \
+            --wait
+          echo "⚠️ CRDs are NOT deleted. Run: kubectl delete crds ... to clean up."
+
+      # ── Verify ────────────────────────────────────────────────────────────
+      - name: Verify monitoring stack
+        if: inputs.action != 'uninstall'
+        run: |
+          echo "## 📊 Monitoring Stack Status" >> $GITHUB_STEP_SUMMARY
+          echo "| Component | Namespace | Replicas |" >> $GITHUB_STEP_SUMMARY
+          echo "|-----------|-----------|---------|" >> $GITHUB_STEP_SUMMARY
+
+          for DEP in \
+            "kube-prometheus-stack-prometheus-operator" \
+            "kube-prometheus-stack-grafana" \
+            "kube-prometheus-stack-kube-state-metrics"; do
+            READY=$(kubectl get deployment/${DEP} -n ${{ env.NAMESPACE }} \
+              -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+            echo "| ${DEP} | ${{ env.NAMESPACE }} | ✅ ${READY} |" >> $GITHUB_STEP_SUMMARY
+          done
+
+          # StatefulSets (Prometheus, Alertmanager)
+          for SS in \
+            "prometheus-kube-prometheus-stack-prometheus" \
+            "alertmanager-kube-prometheus-stack-alertmanager"; do
+            READY=$(kubectl get statefulset/${SS} -n ${{ env.NAMESPACE }} \
+              -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+            echo "| ${SS} | ${{ env.NAMESPACE }} | ✅ ${READY} |" >> $GITHUB_STEP_SUMMARY
+          done
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 🌐 Access URLs" >> $GITHUB_STEP_SUMMARY
+          echo "- Grafana: https://grafana.${{ secrets.DNS_ZONE_NAME }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Prometheus: https://prometheus.${{ secrets.DNS_ZONE_NAME }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Alertmanager: https://alertmanager.${{ secrets.DNS_ZONE_NAME }}" >> $GITHUB_STEP_SUMMARY

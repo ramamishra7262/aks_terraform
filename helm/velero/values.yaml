@@ -1,0 +1,71 @@
+# Velero — AKS cluster backup/restore
+# Chart: https://vmware-tanzu.github.io/helm-charts
+
+image:
+  repository: velero/velero
+  tag: v1.12.2
+
+initContainers:
+  - name: velero-plugin-for-azure
+    image: velero/velero-plugin-for-microsoft-azure:v1.8.2
+    volumeMounts:
+      - mountPath: /target
+        name: plugins
+
+# Workload Identity
+serviceAccount:
+  server:
+    name: velero
+    annotations:
+      azure.workload.identity/client-id: "${VELERO_CLIENT_ID}"
+
+podLabels:
+  azure.workload.identity/use: "true"
+
+# Azure plugin config — uses Workload Identity (no credentials in values)
+configuration:
+  provider: azure
+  backupStorageLocation:
+    - name: default
+      provider: azure
+      bucket: velero
+      config:
+        resourceGroup: "${RESOURCE_GROUP}"
+        storageAccount: "${STORAGE_ACCOUNT_NAME}"
+        subscriptionId: "${AZURE_SUBSCRIPTION_ID}"
+        useAAD: "true"
+  volumeSnapshotLocation:
+    - name: default
+      provider: azure
+      config:
+        resourceGroup: "${RESOURCE_GROUP}"
+        subscriptionId: "${AZURE_SUBSCRIPTION_ID}"
+
+# Schedule: daily full backup at 01:00 UTC, retain 14 days
+schedules:
+  daily-backup:
+    disabled: false
+    schedule: "0 1 * * *"
+    useOwnerReferencesInBackup: false
+    template:
+      ttl: 336h0m0s   # 14 days
+      includedNamespaces:
+        - app
+        - monitoring
+        - ingress-nginx
+      includeClusterResources: true
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    additionalLabels:
+      release: kube-prometheus-stack

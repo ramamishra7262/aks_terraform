@@ -1,0 +1,37 @@
+# CoreDNS — custom ConfigMap overlay for AKS
+# Applied via: kubectl apply -f coredns-custom.yaml
+# AKS manages CoreDNS but allows custom overrides via coredns-custom ConfigMap
+
+# This file is used as reference; actual apply uses coredns-custom-cm.yaml
+replicaCount: 2
+
+service:
+  clusterIP: "172.16.0.10"   # must match dns_service_ip in Terraform
+
+hpa:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 256Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+affinity:
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            k8s-app: kube-dns

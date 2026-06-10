@@ -1,0 +1,12 @@
+variable "resource_group_name"   { type = string }
+variable "location"              { type = string }
+variable "environment"           { type = string }
+variable "project"               { type = string }
+variable "vnet_address_space"    { type = string }
+variable "aks_subnet_prefix"     { type = string }
+variable "pod_subnet_prefix"     { type = string }
+variable "appgw_subnet_prefix"   { type = string }
+variable "pe_subnet_prefix"      { type = string }
+variable "jumpbox_subnet_prefix" { type = string }
+variable "bastion_subnet_prefix" { type = string }
+variable "tags"                  { type = map(string) }

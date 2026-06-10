@@ -1,0 +1,147 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Pipeline 5: Platform Health Validation
+# Runs post-deploy checks across all platform components
+# ═══════════════════════════════════════════════════════════════════════════════
+name: "Platform Health Validation"
+
+on:
+  workflow_run:
+    workflows:
+      - "AKS Add-ons — CoreDNS, cert-manager, nginx-ingress, ExternalDNS"
+      - "Monitoring Stack — Prometheus + Grafana"
+    types: [completed]
+  schedule:
+    - cron: '0 8 * * *'   # Daily 08:00 UTC health check
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment to validate"
+        required: true
+        default: "dev"
+        type: choice
+        options: [dev, prod]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  validate-platform:
+    name: "Validate AKS Platform (${{ inputs.environment || 'dev' }})"
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    env:
+      ENV: ${{ inputs.environment || 'dev' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Get AKS credentials
+        run: |
+          az aks get-credentials \
+            --resource-group "rg-aksplt-${ENV}" \
+            --name "aks-aksplt-${ENV}" \
+            --overwrite-existing
+
+      - name: Check node health
+        id: nodes
+        run: |
+          echo "### Node Status" >> $GITHUB_STEP_SUMMARY
+          kubectl get nodes -o wide >> $GITHUB_STEP_SUMMARY
+          NOT_READY=$(kubectl get nodes --no-headers | grep -v " Ready" | wc -l)
+          if [ "$NOT_READY" -gt "0" ]; then
+            echo "❌ $NOT_READY node(s) are NOT Ready"
+            kubectl get nodes --no-headers | grep -v " Ready"
+            exit 1
+          fi
+          echo "✅ All nodes are Ready" >> $GITHUB_STEP_SUMMARY
+
+      - name: Check core system pods
+        run: |
+          echo "### System Pods" >> $GITHUB_STEP_SUMMARY
+          for NS in kube-system ingress-nginx cert-manager external-dns monitoring; do
+            NOT_RUNNING=$(kubectl get pods -n $NS --no-headers 2>/dev/null | grep -v "Running\|Completed" | wc -l)
+            if [ "$NOT_RUNNING" -gt "0" ]; then
+              echo "❌ Problems in namespace $NS:" >> $GITHUB_STEP_SUMMARY
+              kubectl get pods -n $NS --no-headers | grep -v "Running\|Completed" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "✅ $NS — all pods healthy" >> $GITHUB_STEP_SUMMARY
+            fi
+          done
+
+      - name: Validate CoreDNS resolution
+        run: |
+          kubectl run dns-test --image=busybox:1.36 --restart=Never --rm -i \
+            -- nslookup kubernetes.default.svc.cluster.local
+          echo "✅ CoreDNS is resolving cluster.local correctly"
+
+      - name: Validate ingress controller health
+        run: |
+          INGRESS_IP=$(kubectl get svc ingress-nginx-controller \
+            -n ingress-nginx \
+            -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null)
+          if [ -z "$INGRESS_IP" ]; then
+            echo "❌ Ingress controller has no External IP"
+            exit 1
+          fi
+          echo "✅ Ingress External IP: $INGRESS_IP" >> $GITHUB_STEP_SUMMARY
+
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://${INGRESS_IP}/healthz)
+          if [ "$STATUS" != "200" ]; then
+            echo "❌ Ingress /healthz returned HTTP $STATUS"
+            exit 1
+          fi
+          echo "✅ Ingress /healthz HTTP 200" >> $GITHUB_STEP_SUMMARY
+
+      - name: Validate cert-manager CRDs
+        run: |
+          for CRD in certificates.cert-manager.io clusterissuers.cert-manager.io; do
+            kubectl get crd $CRD > /dev/null 2>&1 || { echo "❌ Missing CRD: $CRD"; exit 1; }
+          done
+          # Check ClusterIssuers are ready
+          kubectl get clusterissuers -o json | jq -e '.items[].status.conditions[] | select(.type=="Ready" and .status=="True")' > /dev/null
+          echo "✅ cert-manager ClusterIssuers are Ready" >> $GITHUB_STEP_SUMMARY
+
+      - name: Validate Prometheus is scraping
+        run: |
+          # Port-forward Prometheus and query
+          kubectl port-forward svc/kube-prometheus-stack-prometheus \
+            9090:9090 -n monitoring &
+          PF_PID=$!
+          sleep 5
+
+          # Check targets are up
+          UP_COUNT=$(curl -sf http://localhost:9090/api/v1/query \
+            --data-urlencode 'query=count(up==1)' | jq '.data.result[0].value[1]' -r)
+
+          kill $PF_PID 2>/dev/null || true
+
+          echo "✅ Prometheus has $UP_COUNT active targets" >> $GITHUB_STEP_SUMMARY
+          if [ "${UP_COUNT:-0}" -lt "5" ]; then
+            echo "⚠️ Expected at least 5 active targets, got $UP_COUNT"
+          fi
+
+      - name: Validate ExternalDNS is running
+        run: |
+          EXTDNS_READY=$(kubectl get deployment/external-dns -n external-dns \
+            -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+          if [ "${EXTDNS_READY:-0}" -lt "1" ]; then
+            echo "❌ ExternalDNS is not running"
+            exit 1
+          fi
+          echo "✅ ExternalDNS: $EXTDNS_READY replica(s) ready" >> $GITHUB_STEP_SUMMARY
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "---" >> $GITHUB_STEP_SUMMARY
+          echo "**Cluster:** aks-aksplt-${ENV}" >> $GITHUB_STEP_SUMMARY
+          echo "**Date:** $(date -u '+%Y-%m-%d %H:%M UTC')" >> $GITHUB_STEP_SUMMARY

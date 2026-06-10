@@ -1,0 +1,56 @@
+# ClusterIssuer using Let's Encrypt DNS-01 challenge via Azure DNS
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-prod
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: ramamishra.me@outlook.com
+    privateKeySecretRef:
+      name: letsencrypt-prod-account-key
+    solvers:
+      - dns01:
+          azureDNS:
+            subscriptionID: "${AZURE_SUBSCRIPTION_ID}"
+            resourceGroupName: "${RESOURCE_GROUP_NAME}"
+            hostedZoneName: "${DNS_ZONE_NAME}"
+            environment: AzurePublicCloud
+            # Workload Identity — no client secret needed
+            managedIdentity:
+              clientID: "${CERT_MANAGER_CLIENT_ID}"
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-staging
+spec:
+  acme:
+    server: https://acme-staging-v02.api.letsencrypt.org/directory
+    email: ramamishra.me@outlook.com
+    privateKeySecretRef:
+      name: letsencrypt-staging-account-key
+    solvers:
+      - dns01:
+          azureDNS:
+            subscriptionID: "${AZURE_SUBSCRIPTION_ID}"
+            resourceGroupName: "${RESOURCE_GROUP_NAME}"
+            hostedZoneName: "${DNS_ZONE_NAME}"
+            environment: AzurePublicCloud
+            managedIdentity:
+              clientID: "${CERT_MANAGER_CLIENT_ID}"
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wildcard-tls
+  namespace: ingress-nginx
+spec:
+  secretName: tls-wildcard-secret
+  issuerRef:
+    name: letsencrypt-prod
+    kind: ClusterIssuer
+  dnsNames:
+    - "*.${DNS_ZONE_NAME}"
+    - "${DNS_ZONE_NAME}"

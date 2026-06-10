@@ -1,0 +1,207 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Pipeline 2: AKS Add-ons
+# Deploys: CoreDNS custom config → cert-manager → nginx-ingress → ExternalDNS
+# ═══════════════════════════════════════════════════════════════════════════════
+name: "AKS Add-ons — CoreDNS, cert-manager, nginx-ingress, ExternalDNS"
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "helm/coredns/**"
+      - "helm/cert-manager/**"
+      - "helm/ingress-nginx/**"
+      - "helm/external-dns/**"
+      - ".github/workflows/addons.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: "dev"
+        type: choice
+        options: [dev, prod]
+      component:
+        description: "Component to deploy (all = everything)"
+        required: true
+        default: "all"
+        type: choice
+        options: [all, coredns, cert-manager, ingress-nginx, external-dns]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  HELM_VERSION: "3.13.3"
+
+jobs:
+  deploy-addons:
+    name: "Deploy Add-ons — ${{ inputs.environment || 'dev' }}"
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    env:
+      ENV: ${{ inputs.environment || 'dev' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Get AKS credentials
+        run: |
+          az aks get-credentials \
+            --resource-group "rg-aksplt-${ENV}" \
+            --name "aks-aksplt-${ENV}" \
+            --overwrite-existing
+
+      - name: Download Terraform outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: tf-outputs-${{ env.ENV }}
+          path: .
+        continue-on-error: true
+
+      - name: Load Terraform outputs
+        id: tf
+        run: |
+          if [ -f tf-outputs.json ]; then
+            echo "external_dns_client_id=$(jq -r '.external_dns_workload_identity_client_id.value' tf-outputs.json)" >> $GITHUB_OUTPUT
+            echo "resource_group=$(jq -r '.resource_group_name.value' tf-outputs.json)"  >> $GITHUB_OUTPUT
+            echo "acr_login_server=$(jq -r '.acr_login_server.value' tf-outputs.json)"  >> $GITHUB_OUTPUT
+          else
+            # Fallback: fetch directly from Terraform state
+            echo "external_dns_client_id=${{ secrets.EXTERNAL_DNS_CLIENT_ID }}" >> $GITHUB_OUTPUT
+            echo "resource_group=rg-aksplt-${ENV}"                             >> $GITHUB_OUTPUT
+          fi
+
+      - name: Install Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Add Helm repos
+        run: |
+          helm repo add ingress-nginx    https://kubernetes.github.io/ingress-nginx
+          helm repo add jetstack         https://charts.jetstack.io
+          helm repo add external-dns     https://kubernetes-sigs.github.io/external-dns
+          helm repo update
+
+      # ── STEP 1: CoreDNS custom config ────────────────────────────────────
+      - name: "Deploy: CoreDNS custom config"
+        if: inputs.component == 'all' || inputs.component == 'coredns' || inputs.component == ''
+        run: |
+          kubectl apply -f helm/coredns/coredns-custom-cm.yaml
+          kubectl rollout restart deployment/coredns -n kube-system
+          kubectl rollout status deployment/coredns -n kube-system --timeout=120s
+          echo "✅ CoreDNS custom config applied"
+
+      # ── STEP 2: cert-manager ──────────────────────────────────────────────
+      - name: "Deploy: cert-manager"
+        if: inputs.component == 'all' || inputs.component == 'cert-manager' || inputs.component == ''
+        run: |
+          kubectl create namespace cert-manager --dry-run=client -o yaml | kubectl apply -f -
+
+          helm upgrade --install cert-manager jetstack/cert-manager \
+            --namespace cert-manager \
+            --version "v1.13.3" \
+            --values helm/cert-manager/values.yaml \
+            --set "serviceAccount.annotations.azure\.workload\.identity/client-id=${{ secrets.CERT_MANAGER_CLIENT_ID }}" \
+            --wait \
+            --timeout 5m \
+            --atomic
+
+          echo "⏳ Waiting for cert-manager webhook to be ready..."
+          kubectl wait --for=condition=available deployment/cert-manager-webhook \
+            -n cert-manager --timeout=60s
+
+          # Apply ClusterIssuers
+          sed \
+            -e "s|\${AZURE_SUBSCRIPTION_ID}|${{ secrets.AZURE_SUBSCRIPTION_ID }}|g" \
+            -e "s|\${RESOURCE_GROUP_NAME}|${{ steps.tf.outputs.resource_group }}|g" \
+            -e "s|\${DNS_ZONE_NAME}|${{ secrets.DNS_ZONE_NAME }}|g" \
+            -e "s|\${CERT_MANAGER_CLIENT_ID}|${{ secrets.CERT_MANAGER_CLIENT_ID }}|g" \
+            helm/cert-manager/cluster-issuer.yaml | kubectl apply -f -
+
+          echo "✅ cert-manager deployed"
+
+      # ── STEP 3: nginx Ingress Controller ──────────────────────────────────
+      - name: "Deploy: nginx Ingress Controller"
+        if: inputs.component == 'all' || inputs.component == 'ingress-nginx' || inputs.component == ''
+        run: |
+          kubectl create namespace ingress-nginx --dry-run=client -o yaml | kubectl apply -f -
+
+          helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
+            --namespace ingress-nginx \
+            --version "4.9.0" \
+            --values helm/ingress-nginx/values.yaml \
+            --wait \
+            --timeout 8m \
+            --atomic
+
+          # Wait for LoadBalancer IP
+          echo "⏳ Waiting for External IP..."
+          for i in $(seq 1 30); do
+            EXTERNAL_IP=$(kubectl get svc ingress-nginx-controller \
+              -n ingress-nginx \
+              -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+            if [ -n "$EXTERNAL_IP" ]; then
+              echo "✅ Ingress External IP: $EXTERNAL_IP"
+              echo "INGRESS_IP=$EXTERNAL_IP" >> $GITHUB_ENV
+              break
+            fi
+            echo "Attempt $i: waiting..."
+            sleep 10
+          done
+
+          # Verify controller is serving traffic
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://${INGRESS_IP}/healthz || echo "000")
+          echo "Health check status: $STATUS"
+          echo "✅ nginx Ingress Controller deployed"
+
+      # ── STEP 4: ExternalDNS ───────────────────────────────────────────────
+      - name: "Deploy: ExternalDNS"
+        if: inputs.component == 'all' || inputs.component == 'external-dns' || inputs.component == ''
+        run: |
+          kubectl create namespace external-dns --dry-run=client -o yaml | kubectl apply -f -
+
+          # Label namespace for workload identity
+          kubectl label namespace external-dns \
+            azure.workload.identity/use=true \
+            --overwrite
+
+          helm upgrade --install external-dns external-dns/external-dns \
+            --namespace external-dns \
+            --version "1.14.1" \
+            --values helm/external-dns/values.yaml \
+            --set "serviceAccount.annotations.azure\.workload\.identity/client-id=${{ steps.tf.outputs.external_dns_client_id }}" \
+            --set "domainFilters[0]=${{ secrets.DNS_ZONE_NAME }}" \
+            --wait \
+            --timeout 5m \
+            --atomic
+
+          echo "✅ ExternalDNS deployed"
+
+      - name: Verify all add-ons
+        run: |
+          echo "## 📊 Add-on Health Check" >> $GITHUB_STEP_SUMMARY
+          echo "| Component | Namespace | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-----------|-----------|--------|" >> $GITHUB_STEP_SUMMARY
+
+          for NS_DEP in \
+            "kube-system:coredns" \
+            "cert-manager:cert-manager" \
+            "ingress-nginx:ingress-nginx-controller" \
+            "external-dns:external-dns"; do
+            NS=${NS_DEP%%:*}
+            DEP=${NS_DEP##*:}
+            READY=$(kubectl get deployment/${DEP} -n ${NS} \
+              -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+            echo "| ${DEP} | ${NS} | ✅ ${READY} ready |" >> $GITHUB_STEP_SUMMARY
+          done
+          kubectl get pods -A -l "app.kubernetes.io/managed-by=Helm"

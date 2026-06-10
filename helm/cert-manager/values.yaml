@@ -1,0 +1,39 @@
+# cert-manager — TLS certificate automation via Let's Encrypt
+installCRDs: true
+replicaCount: 2
+
+# Workload identity for DNS-01 challenge (Azure DNS)
+serviceAccount:
+  annotations:
+    azure.workload.identity/client-id: "${CERT_MANAGER_CLIENT_ID}"
+
+podLabels:
+  azure.workload.identity/use: "true"
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 256Mi
+
+prometheus:
+  enabled: true
+  servicemonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+
+webhook:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+
+cainjector:
+  replicaCount: 1
+
+global:
+  logLevel: 2

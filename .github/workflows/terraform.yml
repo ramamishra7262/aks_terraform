@@ -1,0 +1,312 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Pipeline 1: Terraform — Plan + Apply for AKS Platform Infrastructure
+# ═══════════════════════════════════════════════════════════════════════════════
+name: "Terraform — AKS Platform"
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - ".github/workflows/terraform.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "terraform/**"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: "dev"
+        type: choice
+        options: [dev, prod]
+      action:
+        description: "Terraform action"
+        required: true
+        default: "plan"
+        type: choice
+        options: [plan, apply, destroy]
+
+env:
+  TF_VERSION: "1.6.6"
+  ARM_USE_OIDC: "true"
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  ARM_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+  ARM_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+  WORKING_DIR: terraform
+
+permissions:
+  id-token: write    # Required for OIDC auth with Azure
+  contents: read
+  pull-requests: write
+
+jobs:
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 1: Validate Terraform (every PR and push)
+# ─────────────────────────────────────────────────────────────────────────────
+  validate:
+    name: "Terraform Validate & Lint"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform fmt -check -recursive
+        id: fmt
+
+      - name: Terraform Init (validate only — no backend)
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform validate -json | tee validate.json
+        id: validate
+
+      - name: Install tflint
+        run: |
+          curl -s https://raw.githubusercontent.com/terraform-linters/tflint/master/install_linux.sh | bash
+
+      - name: TFLint
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          tflint --init
+          tflint --format=compact
+
+      - name: Install checkov (security scan)
+        run: pip install checkov --break-system-packages
+
+      - name: Checkov Security Scan
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          checkov -d . \
+            --framework terraform \
+            --output github_failed_only \
+            --soft-fail \
+            --skip-check CKV_AZURE_131   # Skip checks we've intentionally overridden
+
+      - name: Comment PR on format failure
+        if: failure() && steps.fmt.outcome == 'failure' && github.event_name == 'pull_request'
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: terraform-fmt
+          message: |
+            ❌ **Terraform format check failed.**
+            Run `terraform fmt -recursive` in the `terraform/` directory.
+
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 2: Terraform Plan
+# ─────────────────────────────────────────────────────────────────────────────
+  plan:
+    name: "Terraform Plan (${{ inputs.environment || 'dev' }})"
+    runs-on: ubuntu-latest
+    needs: validate
+    environment: ${{ inputs.environment || 'dev' }}
+    env:
+      TF_ENV: ${{ inputs.environment || 'dev' }}
+    outputs:
+      plan_exit_code: ${{ steps.plan.outputs.exitcode }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          terraform init \
+            -reconfigure \
+            -backend-config="key=${TF_ENV}/aks-platform.terraform.tfstate"
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          terraform plan \
+            -var-file="environments/${TF_ENV}/terraform.tfvars" \
+            -var="admin_group_object_id=${{ secrets.AKS_ADMIN_GROUP_OBJECT_ID }}" \
+            -out=tfplan.binary \
+            -detailed-exitcode \
+            -input=false \
+            2>&1 | tee plan.txt
+          echo "exitcode=${PIPESTATUS[0]}" >> $GITHUB_OUTPUT
+        continue-on-error: true
+
+      - name: Convert plan to readable format
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform show -no-color tfplan.binary > plan-readable.txt 2>&1 || true
+
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request'
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: terraform-plan
+          message: |
+            ## 📋 Terraform Plan — `${{ env.TF_ENV }}`
+
+            **Exit code:** ${{ steps.plan.outputs.exitcode }}
+            > 0 = no changes | 1 = error | 2 = changes pending
+
+            <details><summary>Show Plan Output</summary>
+
+            ```hcl
+            ${{ steps.plan.outputs.stdout }}
+            ```
+            </details>
+
+            *Run ID: ${{ github.run_id }}*
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ env.TF_ENV }}-${{ github.run_id }}
+          path: |
+            ${{ env.WORKING_DIR }}/tfplan.binary
+            ${{ env.WORKING_DIR }}/plan-readable.txt
+          retention-days: 7
+
+      - name: Fail on plan error
+        if: steps.plan.outputs.exitcode == '1'
+        run: exit 1
+
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 3: Terraform Apply (main branch + explicit action=apply only)
+# ─────────────────────────────────────────────────────────────────────────────
+  apply:
+    name: "Terraform Apply (${{ inputs.environment || 'dev' }})"
+    runs-on: ubuntu-latest
+    needs: plan
+    if: |
+      (github.ref == 'refs/heads/main' && needs.plan.outputs.plan_exit_code == '2') ||
+      (github.event_name == 'workflow_dispatch' && inputs.action == 'apply')
+    environment: ${{ inputs.environment || 'dev' }}
+    env:
+      TF_ENV: ${{ inputs.environment || 'dev' }}
+    concurrency:
+      group: terraform-apply-${{ inputs.environment || 'dev' }}
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          terraform init \
+            -reconfigure \
+            -backend-config="key=${TF_ENV}/aks-platform.terraform.tfstate"
+
+      - name: Download plan artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ env.TF_ENV }}-${{ github.run_id }}
+          path: ${{ env.WORKING_DIR }}
+
+      - name: Terraform Apply
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          terraform apply \
+            -input=false \
+            -auto-approve \
+            tfplan.binary
+        id: apply
+
+      - name: Capture outputs
+        id: outputs
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          terraform output -json > tf-outputs.json
+          cat tf-outputs.json
+          echo "aks_cluster_name=$(terraform output -raw aks_cluster_name)"    >> $GITHUB_OUTPUT
+          echo "acr_login_server=$(terraform output -raw acr_login_server)"    >> $GITHUB_OUTPUT
+          echo "resource_group=$(terraform output -raw resource_group_name)"   >> $GITHUB_OUTPUT
+          echo "external_dns_client_id=$(terraform output -raw external_dns_workload_identity_client_id)" >> $GITHUB_OUTPUT
+
+      - name: Upload Terraform outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: tf-outputs-${{ env.TF_ENV }}
+          path: ${{ env.WORKING_DIR }}/tf-outputs.json
+          retention-days: 30
+
+      - name: Post apply summary
+        run: |
+          echo "## ✅ Terraform Apply Complete" >> $GITHUB_STEP_SUMMARY
+          echo "| Output | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| AKS Cluster | ${{ steps.outputs.outputs.aks_cluster_name }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| ACR | ${{ steps.outputs.outputs.acr_login_server }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Resource Group | ${{ steps.outputs.outputs.resource_group }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Environment | ${TF_ENV} |" >> $GITHUB_STEP_SUMMARY
+
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 4: Drift Detection (scheduled daily)
+# ─────────────────────────────────────────────────────────────────────────────
+  drift-detection:
+    name: "Drift Detection (${{ matrix.env }})"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    strategy:
+      matrix:
+        env: [dev, prod]
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Terraform Init
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform init -reconfigure -backend-config="key=${{ matrix.env }}/aks-platform.terraform.tfstate"
+      - name: Detect Drift
+        id: drift
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          terraform plan -var-file="environments/${{ matrix.env }}/terraform.tfvars" -detailed-exitcode
+          echo "exitcode=$?" >> $GITHUB_OUTPUT
+        continue-on-error: true
+      - name: Slack alert on drift
+        if: steps.drift.outputs.exitcode == '2'
+        uses: slackapi/slack-github-action@v1
+        with:
+          channel-id: '#devops-alerts'
+          slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
+          payload: |
+            {"text":"⚠️ *Terraform Drift Detected* in `${{ matrix.env }}`\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Run>"}
+
+on:
+  schedule:
+    - cron: '0 6 * * *'

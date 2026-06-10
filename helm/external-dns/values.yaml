@@ -1,0 +1,89 @@
+# external-dns Helm values — Azure DNS provider with Workload Identity
+# Chart: https://kubernetes-sigs.github.io/external-dns/
+
+image:
+  repository: registry.k8s.io/external-dns/external-dns
+  tag: "v0.14.0"
+  pullPolicy: IfNotPresent
+
+# Workload Identity (OIDC) — no credentials in pod
+serviceAccount:
+  create: true
+  name: external-dns
+  annotations:
+    azure.workload.identity/client-id: "${EXTERNAL_DNS_CLIENT_ID}"  # Injected by pipeline
+
+podLabels:
+  azure.workload.identity/use: "true"
+
+provider: azure
+
+# Azure-specific config
+azure:
+  # tenantId, subscriptionId, resourceGroup injected via env vars at deploy time
+  useWorkloadIdentityExtension: true
+
+# DNS zones to manage
+domainFilters:
+  - "${DNS_ZONE_NAME}"    # Injected by pipeline
+
+# Only manage records that ExternalDNS created (don't touch manually created records)
+policy: upsert-only
+
+# Sync every 3 minutes
+interval: 3m
+
+# Sources to watch
+sources:
+  - service
+  - ingress
+
+# Log format
+logFormat: json
+logLevel: info
+
+# Filter by annotation
+annotationFilter: "kubernetes.io/ingress.class=nginx"
+
+# TXT registry — avoids re-creating records on restart
+registry: txt
+txtOwnerId: "aks-external-dns"
+txtPrefix: "externaldns-"
+
+# Resource limits
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 100m
+    memory: 128Mi
+
+# High availability
+replicaCount: 1
+
+# Tolerations — run on system nodes
+tolerations:
+  - key: CriticalAddonsOnly
+    operator: Exists
+
+nodeSelector:
+  kubernetes.io/os: linux
+
+# Security context
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65534
+  capabilities:
+    drop: ["ALL"]
+
+# Prometheus metrics
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    namespace: monitoring
+    additionalLabels:
+      release: kube-prometheus-stack

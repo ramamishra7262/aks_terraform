@@ -1,0 +1,51 @@
+# All platform namespaces — apply before any Helm installs
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ingress-nginx
+  labels:
+    kubernetes.io/metadata.name: ingress-nginx
+    app.kubernetes.io/managed-by: platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cert-manager
+  labels:
+    kubernetes.io/metadata.name: cert-manager
+    app.kubernetes.io/managed-by: platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: external-dns
+  labels:
+    kubernetes.io/metadata.name: external-dns
+    azure.workload.identity/use: "true"
+    app.kubernetes.io/managed-by: platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    kubernetes.io/metadata.name: monitoring
+    app.kubernetes.io/managed-by: platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: velero
+  labels:
+    kubernetes.io/metadata.name: velero
+    azure.workload.identity/use: "true"
+    app.kubernetes.io/managed-by: platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: app
+  labels:
+    kubernetes.io/metadata.name: app
+    app.kubernetes.io/managed-by: platform

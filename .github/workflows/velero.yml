@@ -1,0 +1,115 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Pipeline 4: Velero — AKS Cluster Backup / Restore
+# ═══════════════════════════════════════════════════════════════════════════════
+name: "Velero — Cluster Backup"
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "helm/velero/**"
+      - ".github/workflows/velero.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: "dev"
+        type: choice
+        options: [dev, prod]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  HELM_VERSION:  "3.13.3"
+  CHART_VERSION: "5.2.0"
+  RELEASE_NAME:  "velero"
+  NAMESPACE:     "velero"
+
+jobs:
+  deploy-velero:
+    name: "Deploy Velero (${{ inputs.environment || 'dev' }})"
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    env:
+      ENV: ${{ inputs.environment || 'dev' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Get AKS credentials
+        run: |
+          az aks get-credentials \
+            --resource-group "rg-aksplt-${ENV}" \
+            --name "aks-aksplt-${ENV}" \
+            --overwrite-existing
+
+      - name: Install Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Add Velero Helm repo
+        run: |
+          helm repo add vmware-tanzu https://vmware-tanzu.github.io/helm-charts
+          helm repo update
+
+      - name: Download Terraform outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: tf-outputs-${{ env.ENV }}
+          path: .
+        continue-on-error: true
+
+      - name: Load Terraform outputs
+        id: tf
+        run: |
+          if [ -f tf-outputs.json ]; then
+            echo "velero_client_id=$(jq -r '.velero_workload_identity_client_id.value' tf-outputs.json)" >> $GITHUB_OUTPUT
+            echo "storage_account=$(jq -r '.storage_account_name.value' tf-outputs.json)"               >> $GITHUB_OUTPUT
+            echo "resource_group=$(jq -r '.resource_group_name.value' tf-outputs.json)"                 >> $GITHUB_OUTPUT
+          else
+            echo "velero_client_id=${{ secrets.VELERO_CLIENT_ID }}" >> $GITHUB_OUTPUT
+            echo "storage_account=${{ secrets.STORAGE_ACCOUNT_NAME }}" >> $GITHUB_OUTPUT
+            echo "resource_group=rg-aksplt-${ENV}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create velero namespace
+        run: |
+          kubectl create namespace ${{ env.NAMESPACE }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl label namespace ${{ env.NAMESPACE }} \
+            azure.workload.identity/use=true --overwrite
+
+      - name: Deploy Velero
+        run: |
+          sed \
+            -e "s|\${VELERO_CLIENT_ID}|${{ steps.tf.outputs.velero_client_id }}|g" \
+            -e "s|\${RESOURCE_GROUP}|${{ steps.tf.outputs.resource_group }}|g" \
+            -e "s|\${STORAGE_ACCOUNT_NAME}|${{ steps.tf.outputs.storage_account }}|g" \
+            -e "s|\${AZURE_SUBSCRIPTION_ID}|${{ secrets.AZURE_SUBSCRIPTION_ID }}|g" \
+            helm/velero/values.yaml > /tmp/velero-values-rendered.yaml
+
+          helm upgrade --install ${{ env.RELEASE_NAME }} \
+            vmware-tanzu/velero \
+            --namespace ${{ env.NAMESPACE }} \
+            --version ${{ env.CHART_VERSION }} \
+            --values /tmp/velero-values-rendered.yaml \
+            --wait \
+            --timeout 5m \
+            --atomic
+
+      - name: Verify Velero
+        run: |
+          kubectl get pods -n ${{ env.NAMESPACE }}
+          kubectl get backupstoragelocations -n ${{ env.NAMESPACE }}
+          echo "✅ Velero deployed — daily backups scheduled at 01:00 UTC"

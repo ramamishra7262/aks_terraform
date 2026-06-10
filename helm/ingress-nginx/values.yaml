@@ -1,0 +1,182 @@
+# ingress-nginx Helm values — production AKS configuration
+# Chart: https://kubernetes.github.io/ingress-nginx
+
+controller:
+  replicaCount: 2
+
+  image:
+    repository: registry.k8s.io/ingress-nginx/controller
+    tag: "v1.9.5"
+    pullPolicy: IfNotPresent
+
+  # Use Azure Internal Load Balancer for private cluster
+  # Switch to 'true' for internet-facing; 'false' = internal LB
+  service:
+    enabled: true
+    type: LoadBalancer
+    annotations:
+      service.beta.kubernetes.io/azure-load-balancer-internal: "false"
+      service.beta.kubernetes.io/azure-load-balancer-health-probe-request-path: "/healthz"
+    externalTrafficPolicy: Local
+    ports:
+      http: 80
+      https: 443
+    targetPorts:
+      http: http
+      https: https
+
+  # Config map settings
+  config:
+    use-real-ip: "true"
+    real-ip-header: "X-Forwarded-For"
+    proxy-body-size: "50m"
+    proxy-connect-timeout: "15"
+    proxy-read-timeout: "600"
+    proxy-send-timeout: "600"
+    keep-alive: "75"
+    keep-alive-requests: "1000"
+    upstream-keepalive-connections: "200"
+    log-format-upstream: >
+      {"time":"$time_iso8601","remote_addr":"$remote_addr","x_forwarded_for":"$http_x_forwarded_for",
+      "request_id":"$req_id","status":"$status","request":"$request","uri":"$uri",
+      "request_length":"$request_length","request_time":"$request_time",
+      "upstream_addr":"$upstream_addr","upstream_status":"$upstream_status",
+      "upstream_response_time":"$upstream_response_time","namespace":"$namespace",
+      "ingress_name":"$ingress_name","service_name":"$service_name","service_port":"$service_port"}
+    ssl-protocols: "TLSv1.2 TLSv1.3"
+    ssl-ciphers: "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
+    hsts: "true"
+    hsts-include-subdomains: "true"
+    hsts-max-age: "63072000"
+    enable-ocsp: "false"
+
+  # HTTPS default certificate (wildcard via cert-manager)
+  extraArgs:
+    default-ssl-certificate: "ingress-nginx/tls-wildcard-secret"
+
+  # Metrics for Prometheus
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+      namespace: monitoring
+      additionalLabels:
+        release: kube-prometheus-stack
+    prometheusRule:
+      enabled: true
+      namespace: monitoring
+      additionalLabels:
+        release: kube-prometheus-stack
+      rules:
+        - alert: NGINXConfigFailed
+          expr: count(nginx_ingress_controller_config_last_reload_successful == 0) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            description: NGINX ingress controller config reload has been failing for 1 minute.
+        - alert: NGINXHighHttp4xxErrorRate
+          expr: sum(rate(nginx_ingress_controller_requests{status=~"4.."}[5m])) / sum(rate(nginx_ingress_controller_requests[5m])) * 100 > 5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            description: 4xx error rate is above 5%.
+        - alert: NGINXHighHttp5xxErrorRate
+          expr: sum(rate(nginx_ingress_controller_requests{status=~"5.."}[5m])) / sum(rate(nginx_ingress_controller_requests[5m])) * 100 > 5
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            description: 5xx error rate is above 5%.
+
+  # Resources
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+  # Autoscaling
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+
+  # Pod disruption
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+  # Affinity — spread across nodes
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: ingress-nginx
+
+  # Topology spread
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: ingress-nginx
+
+  # Run on user node pool
+  nodeSelector:
+    kubernetes.io/os: linux
+    agentpool: userpool
+
+  # Security
+  podSecurityContext:
+    runAsUser: 101
+    runAsGroup: 82
+    fsGroup: 82
+
+  containerSecurityContext:
+    allowPrivilegeEscalation: true    # Required for binding to ports 80/443
+    capabilities:
+      drop: ["ALL"]
+      add: ["NET_BIND_SERVICE"]
+    readOnlyRootFilesystem: false
+
+  # Liveness / readiness
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: 10254
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    failureThreshold: 5
+
+  readinessProbe:
+    httpGet:
+      path: /healthz
+      port: 10254
+    initialDelaySeconds: 10
+    periodSeconds: 10
+
+  # Log level (0=error, 1=warn, 2=info, 3=debug)
+  logLevel: 2
+
+# Default backend
+defaultBackend:
+  enabled: true
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+
+# Namespace
+namespaceOverride: "ingress-nginx"

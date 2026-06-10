@@ -1,0 +1,36 @@
+# AKS CoreDNS custom ConfigMap
+# Ref: https://learn.microsoft.com/en-us/azure/aks/coredns-custom
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  # Forward internal .cluster.local to cluster DNS, everything else to Azure resolver
+  log.override: |
+    log
+  azuredns.server: |
+    # Azure private DNS zones — forward to Azure resolver (168.63.129.16)
+    privatelink.azurecr.io:53 {
+        errors
+        cache 30
+        forward . 168.63.129.16
+    }
+    privatelink.vaultcore.azure.net:53 {
+        errors
+        cache 30
+        forward . 168.63.129.16
+    }
+    privatelink.blob.core.windows.net:53 {
+        errors
+        cache 30
+        forward . 168.63.129.16
+    }
+  health.override: |
+    health {
+      lameduck 15s
+    }
+  ready.override: |
+    ready
+  prometheus.override: |
+    prometheus :9153

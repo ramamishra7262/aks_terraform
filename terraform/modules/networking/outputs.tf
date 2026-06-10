@@ -1,0 +1,11 @@
+output "vnet_id"                     { value = azurerm_virtual_network.main.id }
+output "vnet_name"                   { value = azurerm_virtual_network.main.name }
+output "aks_subnet_id"               { value = azurerm_subnet.aks.id }
+output "pod_subnet_id"               { value = azurerm_subnet.pod.id }
+output "appgw_subnet_id"             { value = azurerm_subnet.appgw.id }
+output "pe_subnet_id"                { value = azurerm_subnet.pe.id }
+output "jumpbox_subnet_id"           { value = azurerm_subnet.jumpbox.id }
+output "aks_private_dns_zone_id"     { value = azurerm_private_dns_zone.aks.id }
+output "acr_private_dns_zone_id"     { value = azurerm_private_dns_zone.acr.id }
+output "kv_private_dns_zone_id"      { value = azurerm_private_dns_zone.kv.id }
+output "storage_blob_dns_zone_id"    { value = azurerm_private_dns_zone.storage_blob.id }
